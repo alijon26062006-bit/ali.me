@@ -2,7 +2,7 @@
 
 Base prices live here (in somoni). Admins can override a price or hide a product
 at runtime with /setprice and /hide (stored in the price_overrides table).
-With a Donatix API key the catalog is replaced by the supplier's real products (see build_supplier_catalog);
+With a supplier API key (FazerCards or Donatix) the catalog is replaced by the supplier's real products (see build_supplier_catalog);
 this static list is the fallback for manual delivery.
 """
 import asyncio
@@ -302,7 +302,7 @@ def _category_images(raw: dict) -> dict[str, str]:
 
 
 def build_supplier_catalog(raw: dict) -> list[dict]:
-    """Turns Donatix /products items into the shop's categories. Prices stay in USD here and are
+    """Turns supplier items (Donatix /products shape; FazerCards is converted to it) into the shop's categories. Prices stay in USD here and are
     converted at read time, so a new rate or markup applies immediately."""
     groups: dict[tuple, list] = {}
     for item in raw.get("topup", []):
@@ -521,4 +521,4 @@ async def catalog_sync_loop():
                 log.info("catalog sync: %s", await sync_supplier_catalog())
         except Exception:
             log.exception("catalog sync")
-        await asyncio.sleep(600)  # docs: cache the catalog for 5-15 minutes
+        await asyncio.sleep(getattr(supplier.impl, "sync_interval", 600))  # Donatix docs: cache for 5-15 minutes

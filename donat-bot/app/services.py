@@ -322,7 +322,7 @@ async def send_waiting_orders(bot: Bot) -> int:
         sent += 1
     if sent:
         left = len(waiting) - sent
-        await notify_admins(bot, f"✅ Баланси Donatix пур шуд: {sent} фармоиш ба навбат фиристода шуд."
+        await notify_admins(bot, f"✅ Баланси {supplier.short} пур шуд: {sent} фармоиш ба навбат фиристода шуд."
                                  + (f"\n⏳ Боз {left} фармоиш интизори баланс аст." if left else ""))
         if not left:
             _low_balance_alerted = False
@@ -392,7 +392,7 @@ async def start_fulfillment(bot: Bot, order_id: int, notify: bool = True):
         await db.set_order_status(order_id, "processing", note=WAITING_BALANCE_NOTE)
         if not _low_balance_alerted:
             _low_balance_alerted = True
-            await notify_admins(bot, "💸 <b>Баланси Donatix кам аст!</b>\n\nФармоишҳо бекор намешаванд — онҳо дар навбат "
+            await notify_admins(bot, f"💸 <b>Баланси {supplier.short} кам аст!</b>\n\nФармоишҳо бекор намешаванд — онҳо дар навбат "
                                      "меистанд ва баъди пур кардани баланс худкор бо тартиб фиристода мешаванд.\n"
                                      f"Аввалин: <code>{code}</code> · {order['title']}")
         return
@@ -424,7 +424,7 @@ async def check_supplier_order(bot: Bot, order_id: int):
             r = await supplier.check(ref)
             if r.status == "failed":
                 failed.append(f"{item['title']}: {r.message or 'failed'}")
-                item["refs"].remove(ref)  # money is back on the Donatix balance; retry orders it again
+                item["refs"].remove(ref)  # money is back on the supplier balance; retry orders it again
             elif r.status == "pending":
                 pending = True
             elif r.delivery:
@@ -433,7 +433,7 @@ async def check_supplier_order(bot: Bot, order_id: int):
     if failed:
         await db.set_order_status(order_id, "processing", note="supplier failed")
         user = await db.get_user(order["user_id"])
-        await notify_admins(bot, f"⚠️ Donatix фармоиши <code>{order_code(order_id)}</code>-ро иҷро накард\n"
+        await notify_admins(bot, f"⚠️ {supplier.short} фармоиши <code>{order_code(order_id)}</code>-ро иҷро накард\n"
                                  f"👤 {user_link(user)}\n📦 {order['title']}\n🎮 <code>{order['game_uid']}</code>\n\n"
                                  + "\n".join(failed), admin_order_kb(order_id), ref=f"ord:{order_id}")
     elif not pending:

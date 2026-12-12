@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-command installer for the donat bot (Ubuntu / Debian).
-#   curl -fsSL https://raw.githubusercontent.com/alijon26062006-bit/ali.me/claude/quirky-cannon-jv0k4o/donat-bot/install.sh | sudo bash -s -- <BOT_TOKEN> [DONATIX_KEY] [ADMIN_ID] [owner=NEW_OWNER_ID] [DOMAIN]
+#   curl -fsSL https://raw.githubusercontent.com/alijon26062006-bit/ali.me/claude/quirky-cannon-jv0k4o/donat-bot/install.sh | sudo bash -s -- <BOT_TOKEN> [SUPPLIER_KEY fc_…|dx_…] [ADMIN_ID] [owner=NEW_OWNER_ID] [DOMAIN]
 # Installs everything, starts the bot as a service and prints a one-time link: press START in it to become admin.
 # With a domain it serves the Mini App over HTTPS via Caddy; without one it uses a free
 # temporary Cloudflare tunnel (the https address changes after every restart — fine for testing).
@@ -20,14 +20,14 @@ ask_secret() { local v; read -r -s -p "$1" v </dev/tty; echo >/dev/tty; v=${v//$
 
 say "Танзимот / Настройки"
 # Arguments in any order, recognised by their shape:
-#   123456:ABC…   bot token        dx_live_…  Donatix API key
+#   123456:ABC…   bot token        fc_…  FazerCards API key   dx_live_…  Donatix API key
 #   7418217143    admin ID         shop.tj    domain
 #   owner=7418217143  new owner: full access, gets the Panel button
 BOT_TOKEN=${BOT_TOKEN:-}; ADMIN_IDS=${ADMIN_IDS:-}; DOMAIN=${DOMAIN:-}; SUPPLIER_KEY=${SUPPLIER_KEY:-}; NEW_OWNER=""
 for arg in "$@"; do
   arg=${arg//[[:space:]]/}
   if [[ "$arg" =~ ^[0-9]+:[A-Za-z0-9_-]{30,}$ ]]; then BOT_TOKEN=$arg
-  elif [[ "$arg" =~ ^dx_[A-Za-z0-9_]+$ ]]; then SUPPLIER_KEY=$arg
+  elif [[ "$arg" =~ ^(dx|fc)_[A-Za-z0-9_-]+$ ]]; then SUPPLIER_KEY=$arg; NEW_SUPPLIER_KEY=$arg
   elif [[ "$arg" =~ ^owner[=:]([0-9]{5,15})$ ]]; then NEW_OWNER=${BASH_REMATCH[1]}; ADMIN_IDS=${ADMIN_IDS:+$ADMIN_IDS,}$NEW_OWNER
   elif [[ "$arg" =~ ^[0-9]{5,15}$ ]]; then ADMIN_IDS=${ADMIN_IDS:+$ADMIN_IDS,}$arg
   elif [[ "$arg" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then DOMAIN=$arg
@@ -37,7 +37,8 @@ done
 getenv() { [ -f "$APP/.env" ] && grep -E "^$1=" "$APP/.env" | cut -d= -f2- || true; }
 # update: keep what is already saved on the server
 BOT_TOKEN=${BOT_TOKEN:-$(getenv BOT_TOKEN)}
-SUPPLIER_KEY=${SUPPLIER_KEY:-$(getenv SUPPLIER_API_KEY)}
+OLD_SUPPLIER_KEY=$(getenv SUPPLIER_API_KEY)
+SUPPLIER_KEY=${SUPPLIER_KEY:-$OLD_SUPPLIER_KEY}
 DOMAIN=${DOMAIN:-$(getenv WEBAPP_URL | sed -n 's#^https://##p' | grep -v trycloudflare || true)}
 if [ -z "$BOT_TOKEN" ]; then  # interactive fallback
   while [ -z "$BOT_TOKEN" ]; do
@@ -47,7 +48,11 @@ if [ -z "$BOT_TOKEN" ]; then  # interactive fallback
 fi
 [[ "$BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]{30,}$ ]] || { echo "❌ Токен нодуруст / Неверный токен"; exit 1; }
 echo "✅ Токен қабул шуд / Токен принят"
-[ -n "$SUPPLIER_KEY" ] && echo "✅ Donatix API: ${SUPPLIER_KEY:0:8}…" || echo "ℹ️ Donatix API нест — иҷрои дастӣ / без API — ручная выдача"
+case "$SUPPLIER_KEY" in
+  fc_*) echo "✅ FazerCards API: ${SUPPLIER_KEY:0:6}…" ;;
+  dx_*) echo "✅ Donatix API: ${SUPPLIER_KEY:0:8}…" ;;
+  *) echo "ℹ️ API-и таъминкунанда нест — иҷрои дастӣ / без API — ручная выдача" ;;
+esac
 
 say "Насби барномаҳо / Установка пакетов"
 export DEBIAN_FRONTEND=noninteractive
@@ -90,8 +95,13 @@ if [ -n "$ADMIN_IDS" ]; then  # add to the admins already saved, never replace t
   echo "👥 Админҳо / Админы: $MERGED"
 fi
 if [ -n "$SUPPLIER_KEY" ]; then
+  # switching Donatix -> FazerCards: the old Donatix key stays for Free Fire guild bots (FazerCards has none)
+  if [[ "$SUPPLIER_KEY" == fc_* && "$OLD_SUPPLIER_KEY" == dx_* && -z "$(getenv DONATIX_API_KEY)" ]]; then
+    set_env DONATIX_API_KEY "$OLD_SUPPLIER_KEY"
+  fi
   set_env SUPPLIER_API_KEY "$SUPPLIER_KEY"
-  set_env SUPPLIER_API_URL "https://donatix.tj/api/v1"
+  if [[ "$SUPPLIER_KEY" == fc_* ]]; then set_env SUPPLIER_API_URL "https://api.fzr.cards/api/v2"
+  else set_env SUPPLIER_API_URL "https://donatix.tj/api/v1"; fi
 fi
 OWNER_CODE=$(getenv OWNER_CODE)
 if [ -z "$OWNER_CODE" ]; then
@@ -193,6 +203,22 @@ if owner:
     put("panel_kb_sent", "")  # resend the Panel button to every admin on start
 db.commit()
 print("👑 Соҳиб / Владелец:", owner) if owner else None
+PY
+fi
+
+if [ -n "${NEW_SUPPLIER_KEY:-}" ] && [ -f "$APP/data.db" ]; then  # a key given here beats one saved in /panel
+  python3 - "$APP/data.db" "$NEW_SUPPLIER_KEY" <<'PY'
+import sqlite3, sys
+path, key = sys.argv[1:]
+db = sqlite3.connect(path)
+db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+row = db.execute("SELECT value FROM settings WHERE key='supplier_api_key'").fetchone()
+old = row[0] if row else ""
+has_dx = db.execute("SELECT value FROM settings WHERE key='donatix_api_key' AND value<>''").fetchone()
+if key.startswith("fc_") and old.startswith("dx_") and not has_dx:
+    db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('donatix_api_key', ?)", (old,))
+db.execute("DELETE FROM settings WHERE key IN ('supplier_api_key', 'supplier_catalog')")
+db.commit()
 PY
 fi
 

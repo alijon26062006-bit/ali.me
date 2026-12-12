@@ -1,8 +1,10 @@
-"""Supplier (auto-delivery) adapter for Donatix (https://donatix.tj/api/v1).
+"""Supplier (auto-delivery) adapters: FazerCards (https://api.fzr.cards/api/v2, keys `fc_…`) and
+Donatix (https://donatix.tj/api/v1, keys `dx_…`). The key's prefix picks the supplier.
 
 The rest of the bot only calls `supplier.deliver()`, `supplier.check()`, `supplier.check_account()`
 and `supplier.products()`. Without SUPPLIER_API_KEY the bot uses `ManualSupplier` and orders go to
-admins for manual delivery.
+admins for manual delivery. FazerCards has no guild bots, so those still go through Donatix when a
+Donatix key is kept (DONATIX_API_KEY / setting donatix_api_key), otherwise admins deliver them by hand.
 """
 import asyncio
 import logging
@@ -70,6 +72,7 @@ class SupplierError(Exception):
 class ManualSupplier:
     enabled = False
     name = "дастӣ"
+    short = "дастӣ"
 
     async def deliver(self, sku: str, fields: dict, quantity: int | None, order_code: str) -> DeliveryResult:
         return DeliveryResult("manual", message="Supplier API is not configured")
@@ -102,6 +105,7 @@ class ManualSupplier:
 class DonatixSupplier:
     enabled = True
     name = "Donatix API"
+    short = "Donatix"
 
     def __init__(self, base_url: str, api_key: str):
         self.base_url = base_url.rstrip("/")
@@ -345,6 +349,248 @@ def _find_rate(obj, depth: int = 0) -> float | None:
     return None
 
 
+FAZER_URL = "https://api.fzr.cards/api/v2"
+DONATIX_URL = "https://donatix.tj/api/v1"
+FZ_PREFIX = "fz:"            # top-up sku: "fz:<category_id>:<offer_id>"
+FZ_STARS = "fz_stars"        # Telegram Stars, quantity in dx_quantity
+FZ_PREMIUM = "fz_premium_"   # Telegram Premium: fz_premium_3m / 6m / 12m
+FZ_DONE = {"completed", "complete", "done", "success", "succeeded", "delivered", "fulfilled"}
+FZ_FAILED = {"failed", "fail", "error", "refunded", "refund", "cancelled", "canceled", "rejected", "declined", "expired"}
+
+
+def _fz_code(e: "SupplierError") -> str:
+    """FazerCards error codes are not listed in the docs: map the ones the bot reacts to by their meaning."""
+    text = f"{e.code} {e}".lower()
+    if "insufficient" in text or "not enough" in text or "недостаточно" in text or e.status == 402:
+        return "insufficient_balance"
+    if any(w in text for w in ("player_not_found", "invalid_player", "player id", "invalid id", "user not found",
+                               "username not found", "account_not_found", "invalid_username")):
+        return "player_not_found"
+    return e.code
+
+
+class FazerCardsSupplier(DonatixSupplier):
+    """FazerCards public API v2. Same interface as DonatixSupplier; `products()` returns items in the
+    Donatix /products shape so the catalog builder works unchanged."""
+    name = "FazerCards API"
+    short = "FazerCards"
+    sync_interval = 1800  # the catalog is one request per game, so refresh it every 30 minutes
+
+    def __init__(self, base_url: str, api_key: str, glory: "DonatixSupplier | None" = None):
+        super().__init__(base_url, api_key)
+        self.glory = glory  # Donatix, only for Free Fire guild bots
+        self._offers: dict[str, tuple[str, str]] = {}
+        self._validate: tuple[float, dict] | None = None
+
+    async def _http(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=40),
+                headers={"X-API-Key": self.api_key, "Accept": "application/json", "User-Agent": "donat-bot/1.0"})
+        return self._session
+
+    # ---------------- catalog
+    async def _topup_categories(self) -> list[dict]:
+        items, cursor = [], None
+        for _ in range(50):
+            params = {"limit": 500, "include_ui": 1, **({"cursor": cursor} if cursor else {})}
+            data = await self.request("GET", "/topups", params=params)
+            items += [x for x in data.get("items") or [] if isinstance(x, dict) and x.get("category_id")]
+            meta = data.get("meta") or {}
+            cursor = meta.get("next_cursor")
+            if not cursor or not meta.get("has_more", True):
+                break
+        return items
+
+    @staticmethod
+    def _field(f: dict) -> dict:
+        options = [o.get("value") or o.get("label") or o.get("name") for o in f.get("options") or [] if isinstance(o, dict)]
+        options = [str(o) for o in options if o]
+        hint = " / ".join(options[:6]) + (" …" if len(options) > 6 else "")
+        return {"key": str(f.get("key") or "player_id"), "label": str(f.get("label") or ""),
+                "placeholder": str(f.get("placeholder") or hint or f.get("label") or "")}
+
+    async def products(self, kind: str) -> list[dict]:
+        if kind == "telegram_stars":
+            data = await self.request("GET", "/telegram/stars")
+            return [{"product_id": FZ_STARS, "name": "Telegram Stars", "price_usd": data.get("price_per_star"),
+                     "min_quantity": data.get("min_amount") or 50, "max_quantity": data.get("max_amount") or 100000}]
+        if kind == "telegram_premium":
+            data = await self.request("GET", "/telegram/premium")
+            return [{"product_id": f"{FZ_PREMIUM}{p['months']}m", "name": f"Telegram Premium {p['months']}",
+                     "price_usd": p.get("price_usd")} for p in data.get("plans") or [] if p.get("months")]
+        if kind != "topup":
+            return []
+        cats = await self._topup_categories()
+        gate = asyncio.Semaphore(4)
+
+        async def offers(cat: dict) -> list[dict]:
+            async with gate:
+                try:
+                    data = await self.request("GET", "/topups/offers",
+                                              params={"category_id": cat["category_id"], "include_ui": 1})
+                except Exception as e:
+                    log.warning("FazerCards offers %s: %s", cat.get("category_id"), e)
+                    return []
+            cid = str(cat["category_id"])
+            fields = [self._field(f) for f in data.get("fields") or [] if isinstance(f, dict)] or [{"key": "player_id"}]
+            out = []
+            for o in data.get("offers") or []:
+                if not isinstance(o, dict) or not o.get("offer_id"):
+                    continue
+                sku = f"{FZ_PREFIX}{cid}:{o['offer_id']}"
+                self._offers[sku] = (cid, str(o["offer_id"]))
+                out.append({"product_id": sku, "category_id": cid, "category_name": data.get("name") or cat.get("name"),
+                            "region": "", "title": o.get("name"), "name": o.get("name"),
+                            "price_usd": o.get("price_usd"), "fields": fields,
+                            "image": o.get("imageurl") or ""})
+            return out
+
+        result = []
+        for chunk in await asyncio.gather(*(offers(c) for c in cats)):
+            result += chunk
+        return result
+
+    @property
+    def origin(self) -> str:
+        return "https://api.fzr.cards"
+
+    async def categories(self) -> list[dict]:
+        try:
+            return [{**c, "image": c.get("imageurl") or ""} for c in await self._topup_categories()]
+        except Exception as e:
+            log.warning("FazerCards categories: %s", e)
+            return []
+
+    async def usd_rate(self) -> float | None:
+        return None  # FazerCards works in USD only: the somoni rate is set in the panel
+
+    # ---------------- orders
+    @staticmethod
+    def _parse(order: dict) -> DeliveryResult:
+        status = str(order.get("status", "")).lower()
+        ref = next((str(v) for k in ("id", "order_id", "public_id", "orderId", "publicId")
+                    if re.fullmatch(r"ord-\d+", str(v := order.get(k, "")))), "")
+        ref = ref or str(order.get("id") or order.get("order_id") or "")
+        delivery = order.get("delivery") or order.get("codes") or order.get("keys") or []
+        if isinstance(delivery, (str, dict)):
+            delivery = [delivery]
+        if status in FZ_DONE:
+            return DeliveryResult("done", ref, delivery=delivery)
+        if status in FZ_FAILED:
+            reason = order.get("error") or order.get("failReason") or order.get("fail_reason") or order.get("note") or status
+            return DeliveryResult("failed", ref, str(reason)[:300])
+        return DeliveryResult("pending", ref)
+
+    def _split(self, sku: str) -> tuple[str, str]:
+        if sku in self._offers:
+            return self._offers[sku]
+        cid, _, offer = sku[len(FZ_PREFIX):].partition(":")
+        return cid, offer
+
+    async def deliver(self, sku: str, fields: dict, quantity: int | None, order_code: str) -> DeliveryResult:
+        if not sku:
+            return DeliveryResult("manual", message="Product has no supplier product_id")
+        if sku.startswith(GLORY_PREFIX):
+            if self.glory:
+                return await self.glory.deliver(sku, fields, quantity, order_code)
+            return DeliveryResult("manual", message="FazerCards ботҳои гилдия надорад — дастӣ иҷро кунед")
+        username = "@" + str(fields.get("telegram_username") or next(iter(fields.values()), "")).strip().lstrip("@")
+        if sku == FZ_STARS:
+            path, body = "/telegram/stars/buy", {"telegram_username": username, "quantity": int(quantity or 50)}
+        elif sku.startswith(FZ_PREMIUM):
+            months = int(re.sub(r"\D", "", sku[len(FZ_PREMIUM):]) or 3)
+            path, body = "/telegram/premium/buy", {"telegram_username": username, "months": months}
+        elif sku.startswith(FZ_PREFIX):
+            cid, offer = self._split(sku)
+            check = await self.check_account(sku, fields)
+            if check.get("supported") and check.get("valid") is False:  # nothing is charged for a typo
+                return DeliveryResult("failed", message="ID нодуруст", code="player_not_found")
+            path, body = "/topups/order", {"category_id": cid, "offer_id": offer, "fields": fields}
+        else:
+            return DeliveryResult("manual", message=f"Unknown product {sku}")
+        await self.order_limit.acquire()
+        try:
+            data = await self.request("POST", path, json=body, idempotency_key=f"{order_code}-{uuid.uuid4().hex[:16]}")
+            order = data.get("order") if isinstance(data.get("order"), dict) else data
+            result = self._parse(order)
+            if not result.ref:  # accepted, but we can't follow it: let admins confirm
+                return DeliveryResult("failed", message="FazerCards: рақами фармоиш нест, дар панел санҷед", code="no_ref")
+            return result
+        except SupplierError as e:
+            code = _fz_code(e)
+            log.warning("FazerCards order %s failed: %s (%s)", order_code, e, code)
+            return DeliveryResult("failed", message=str(e)[:300], code=code)
+        except Exception as e:
+            log.exception("FazerCards order %s", order_code)
+            return DeliveryResult("failed", message=f"network: {str(e)[:200]}", code="network")
+
+    async def check(self, ref: str) -> DeliveryResult:
+        if not ref.startswith("ord-"):  # gl-… guild bots and dx-… orders sent before the switch live at Donatix
+            return await self.glory.check(ref) if self.glory else DeliveryResult("pending", ref, "Donatix order")
+        await self.status_limit.acquire()
+        try:
+            data = await self.request("GET", f"/orders/{ref}")
+            return self._parse(data.get("order") or {})
+        except SupplierError as e:
+            if e.status == 404:
+                return DeliveryResult("failed", ref, str(e), e.code)
+            return DeliveryResult("pending", ref, str(e))
+        except Exception as e:
+            return DeliveryResult("pending", ref, str(e)[:200])
+
+    async def _validate_games(self) -> dict:
+        """category_id -> fields of games whose Player ID FazerCards can check (cached for an hour)."""
+        if self._validate and self._validate[0] > time.time():
+            return self._validate[1]
+        data = await self.request("GET", "/topups/validate-id")
+        games = {str(x["category_id"]): x.get("fields") or [] for x in data.get("items") or []
+                 if isinstance(x, dict) and x.get("category_id")}
+        self._validate = (time.time() + 3600, games)
+        return games
+
+    async def check_account(self, sku: str, fields: dict) -> dict:
+        if not sku.startswith(FZ_PREFIX):
+            return {"supported": False}
+        cid, _ = self._split(sku)
+        key = (cid, tuple(sorted(fields.items())))
+        cached = self._account_cache.get(key)
+        if cached and cached[0] > time.time():
+            return cached[1]
+        try:
+            games = await self._validate_games()
+        except Exception as e:
+            return {"supported": False, "error": str(e)[:200]}
+        if cid not in games:
+            return {"supported": False}
+        wanted = [str(f.get("key")) for f in games[cid] if isinstance(f, dict) and f.get("key")]
+        body = {k: str(fields[k]) for k in wanted if k in fields}
+        if wanted and not body and len(wanted) == 1 and len(fields) == 1:  # same value, other key name
+            body = {wanted[0]: str(next(iter(fields.values())))}
+        if not await self.account_limit.acquire(max_wait=3):
+            return {"supported": False}
+        try:
+            data = await self.request("POST", "/topups/validate-id", json={"category_id": cid, "fields": body or fields})
+            result = {"supported": True, "valid": bool(data.get("valid")), "player_name": data.get("player_name") or ""}
+        except Exception as e:  # 422: couldn't confirm, 502/503: check is down — never block the order for it
+            return {"supported": False, "error": str(e)[:200]}
+        self._account_cache[key] = (time.time() + 600, result)
+        return result
+
+    async def close(self):
+        await super().close()
+        if self.glory:
+            await self.glory.close()
+
+
+def supplier_kind(key: str) -> str:
+    return "fazer" if key.startswith("fc_") else "donatix" if key else ""
+
+
+def supplier_name(key: str) -> str:
+    return {"fazer": "FazerCards", "donatix": "Donatix"}.get(supplier_kind(key), "—")
+
+
 class SupplierSwitch:
     """The supplier everyone imports. The API key can be replaced at runtime (/panel) without a restart."""
 
@@ -353,7 +599,15 @@ class SupplierSwitch:
         self.configure(config.overrides.get("supplier_api_key") or config.supplier_api_key)
 
     def configure(self, key: str):
-        self.impl = DonatixSupplier(config.supplier_api_url or "https://donatix.tj/api/v1", key) if key else ManualSupplier()
+        url = config.supplier_api_url
+        if supplier_kind(key) == "fazer":
+            dx_key = config.overrides.get("donatix_api_key") or config.donatix_api_key
+            glory = DonatixSupplier(DONATIX_URL, dx_key) if dx_key.startswith("dx_") else None
+            self.impl = FazerCardsSupplier(url if "fzr" in url else FAZER_URL, key, glory)
+        elif key:
+            self.impl = DonatixSupplier(url if "donatix" in url else DONATIX_URL, key)
+        else:
+            self.impl = ManualSupplier()
 
     def __getattr__(self, name):
         return getattr(self.impl, name)

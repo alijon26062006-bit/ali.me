@@ -37,6 +37,22 @@
 - 💱 Курс рубля, 📢 рассылка, статистика.
 - Команды для опытных: `/help`, `/setprice`, `/hide`, `/show`, `/products`, `/balance`, `/ban`, `/say`.
 
+## FazerCards (автовыдача, основной поставщик)
+
+Ключ FazerCards (`fc_…`, панель FazerCards → Profile → API key) включает автовыдачу через
+`https://api.fzr.cards/api/v2`. Поставщик выбирается по ключу сам: `fc_…` — FazerCards, `dx_…` — Donatix.
+
+- каталог: игры `/topups` + пакеты `/topups/offers` (обновление раз в 30 минут), Telegram Stars и Premium;
+- перед заказом проверяет ID игрока (`/topups/validate-id`) — при неверном ID деньги клиенту возвращаются сразу,
+  у FazerCards ничего не списывается;
+- заказ: `/topups/order`, `/telegram/stars/buy`, `/telegram/premium/buy` с Idempotency-Key, статус `/orders/ord-N`;
+- цены FazerCards в долларах; курс сомони ставится в /panel → 💵 Қурб;
+- ботов для гильдии у FazerCards нет: они идут через Donatix, если его ключ сохранён (при смене ключа с `dx_` на `fc_`
+  старый ключ Donatix сохраняется для гильдии сам; /panel → ⚙️ → «🛡 Donatix барои гилдия»), иначе такие заказы
+  приходят админам на ручное выполнение.
+
+Сменить ключ: /panel → ⚙️ Танзимот → 🔑 Калиди API, или та же команда установки с новым ключом.
+
 ## Donatix (автовыдача)
 
 С ключом Donatix бот сам:
@@ -59,10 +75,10 @@
 На сервере с Ubuntu/Debian выполните:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alijon26062006-bit/ali.me/claude/quirky-cannon-jv0k4o/donat-bot/install.sh | sudo bash -s -- ТОКЕН_БОТА КЛЮЧ_DONATIX
+curl -fsSL https://raw.githubusercontent.com/alijon26062006-bit/ali.me/claude/quirky-cannon-jv0k4o/donat-bot/install.sh | sudo bash -s -- ТОКЕН_БОТА КЛЮЧ_FAZERCARDS
 ```
 
-Аргументы после `--` в любом порядке: токен бота, ключ Donatix (`dx_live_…`), при желании ваш ID и домен.
+Аргументы после `--` в любом порядке: токен бота, ключ поставщика (`fc_…` FazerCards или `dx_live_…` Donatix), при желании ваш ID и домен.
 Без домена для теста включится бесплатный временный HTTPS-адрес Cloudflare. В конце скрипт покажет ссылку —
 нажмите в ней **START**, и бот сохранит вас админом.
 Повторный запуск той же команды обновляет бота, сохраняя `.env` и базу.

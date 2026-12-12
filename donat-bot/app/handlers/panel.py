@@ -17,7 +17,7 @@ from ..config import config
 from ..db import db, order_code, topup_code
 from ..services import (admin_order_kb, apply_menu_button, any_method, money, receipt_caption, receipt_kb,
                         remember_admin_copy, user_link)
-from ..supplier import supplier
+from ..supplier import DonatixSupplier, DONATIX_URL, FazerCardsSupplier, supplier, supplier_kind, supplier_name
 from ..web import MEDIA_DIR
 from .admin import Broadcast, stats_text
 
@@ -477,8 +477,8 @@ async def got_rate(message: Message, state: FSMContext):
 @router.callback_query(F.data == "ap:usd")
 async def cb_usd(call: CallbackQuery, state: FSMContext):
     await state.set_state(PanelInput.usd)
-    await call.message.answer(f"💵 Қурби ҳозира: 1 $ = <b>{config.usd_rate:g}</b> сомонӣ (нархи Donatix бо доллар аст).\n"
-                              "Қурби навро нависед, масалан <code>10.95</code>. Барои қурби автоматии Donatix: <code>auto</code>"
+    await call.message.answer(f"💵 Қурби ҳозира: 1 $ = <b>{config.usd_rate:g}</b> сомонӣ (нархи таъминкунанда бо доллар аст).\n"
+                              "Қурби навро нависед, масалан <code>10.95</code>. Барои қурби автоматӣ (танҳо Donatix): <code>auto</code>"
                               + CANCEL_HINT)
     await call.answer()
 
@@ -558,7 +558,7 @@ async def report_text(since: int, until: int, title: str) -> str:
              f"✅ Фармоишҳои иҷрошуда: <b>{r['orders']}</b> ({r['buyers']} харидор)",
              f"💰 Гардиш: <b>{money(r['revenue'])}</b>"]
     if r["cost_usd"]:
-        lines.append(f"💵 Хароҷоти Donatix: ${r['cost_usd']:.2f} ≈ {money(cost)}")
+        lines.append(f"💵 Хароҷоти таъминкунанда: ${r['cost_usd']:.2f} ≈ {money(cost)}")
         lines.append(f"📈 Фоидаи тахминӣ: <b>{money(r['revenue'] - cost)}</b>"
                      + (" (баъзе фармоишҳо бе нарх)" if r["unknown_cost"] else ""))
     lines += [f"❌ Бекоршуда: {r['cancelled']}",
@@ -812,7 +812,7 @@ async def _product_view(cat_id: str, idx: int) -> tuple[str, InlineKeyboardMarku
     parts = _price_parts(p, await db.price_overrides())
     lines = [f"📦 <b>{p['title']}</b> ({cat['title']})", f"<code>{p['id']}</code>", ""]
     if parts["cost"] is not None:
-        lines.append(f"💵 Нархи Donatix: <b>${p['price_usd']:.4f}</b> = {parts['cost']:.2f} см (қурби {config.usd_rate:g})")
+        lines.append(f"💵 Нархи {supplier.short}: <b>${p['price_usd']:.4f}</b> = {parts['cost']:.2f} см (қурби {config.usd_rate:g})")
     lines.append(f"📈 Нархи автоматӣ{f' (+{config.markup:g}%)' if parts['cost'] is not None else ''}: {parts['auto']:.2f} см")
     if parts["manual"] is not None:
         lines.append(f"✏️ Нархи дастӣ: <b>{parts['manual']:.2f} см</b>")
@@ -889,7 +889,10 @@ SETTING_PROMPTS = {
     "sub_channel": ("📢 Канали обунаи ҳатмӣ: <code>@channel</code>\n"
                     "Аввал ботро ба канал ҳамчун <b>админ</b> илова кунед, вагарна санҷида наметавонад."),
     "shop_name": "🏷 Номи нави мағоза (масалан <code>NEMAT DONAT</code>), то 32 ҳарф",
-    "supplier_api_key": "🔑 Калиди нави Donatix API (<code>dx_live_…</code>). Паём баъд аз сабт нест карда мешавад.",
+    "supplier_api_key": ("🔑 Калиди нави таъминкунанда:\n<code>fc_…</code> — FazerCards\n<code>dx_…</code> — Donatix\n"
+                         "Паём баъд аз сабт нест карда мешавад."),
+    "donatix_api_key": ("🛡 Калиди Donatix (<code>dx_…</code>) танҳо барои ботҳои гилдия, вақте таъминкунанда FazerCards аст.\n"
+                        "<code>off</code> — хомӯш (фармоишҳои гилдия ба админҳо меоянд)."),
     "glory_region": ("🛡 Регион барои ботҳои гилдия (ID аз рӯйхати Donatix).\n"
                      "<code>auto</code> — бот худаш региони СНГ-ро меёбад."),
 }
@@ -898,7 +901,8 @@ SETTING_PROMPTS = {
 def _settings_view() -> tuple[str, InlineKeyboardMarkup]:
     o = config.overrides
     sub_on = o.get("sub_required") == "1"
-    key = o.get("supplier_api_key") or config.supplier_api_key
+    key = getattr(supplier.impl, "api_key", "")  # the key in use right now
+    dx = o.get("donatix_api_key") or config.donatix_api_key
     cents = config.unique_cents
     text = ("⚙️ <b>Танзимот</b>\n\n"
             f"🏷 Ном: <b>{config.shop_name}</b>\n"
@@ -907,8 +911,9 @@ def _settings_view() -> tuple[str, InlineKeyboardMarkup]:
             f"📞 Дастгирӣ: {config.support_url}\n"
             f"⭐ Канал/шарҳҳо: {config.reviews_url}\n"
             f"📢 Обунаи ҳатмӣ: {('✅ ' + o.get('sub_channel', '')) if sub_on and o.get('sub_channel') else '❌ хомӯш'}\n"
-            f"🔑 Donatix API: {('…' + key[-4:]) if key else 'нест'} · {supplier.name}\n"
-            f"🛡 Региони ботҳои гилдия: {o.get('glory_region') or 'худкор (СНГ)'}")
+            f"🔑 Таъминкунанда: <b>{supplier.name}</b> · {('…' + key[-4:]) if key else 'калид нест'}\n"
+            + (f"🛡 Donatix барои гилдия: {('…' + dx[-4:]) if dx else '❌ нест (дастӣ)'}\n" if supplier_kind(key) == "fazer" else "")
+            + f"🛡 Региони ботҳои гилдия: {o.get('glory_region') or 'худкор (СНГ)'}")
     return text, kb(
         [B(text="📞 Дастгирӣ", callback_data="ap:sv:support_url"), B(text="⭐ Канал", callback_data="ap:sv:reviews_url")],
         [B(text="📢 Канали обуна", callback_data="ap:sv:sub_channel"),
@@ -916,8 +921,9 @@ def _settings_view() -> tuple[str, InlineKeyboardMarkup]:
         [B(text="🏷 Номи мағоза", callback_data="ap:sv:shop_name"),
          B(text="🪙 Тиинҳо: " + ("хомӯш кун" if cents else "фаъол кун"), callback_data="ap:cents")],
         [B(text="🛍 Мағоза: " + ("хомӯш кун" if config.menu_button else "фаъол кун"), callback_data="ap:menubtn")],
-        [B(text="🔑 Donatix API", callback_data="ap:sv:supplier_api_key"),
+        [B(text="🔑 Калиди API", callback_data="ap:sv:supplier_api_key"),
          B(text="🛡 Регион · гилдия", callback_data="ap:sv:glory_region")],
+        [B(text="🛡 Donatix барои гилдия", callback_data="ap:sv:donatix_api_key")],
         [BACK])
 
 
@@ -935,9 +941,10 @@ async def cb_setting_edit(call: CallbackQuery, state: FSMContext):
     await state.set_state(PanelInput.setting)
     await state.update_data(key=key)
     extra = ""
-    if key == "glory_region" and supplier.enabled:  # show what Donatix offers right now
+    glory = supplier.impl.glory if isinstance(supplier.impl, FazerCardsSupplier) else (supplier.impl if supplier.enabled else None)
+    if key == "glory_region" and glory:  # show what Donatix offers right now
         try:
-            items = (await supplier.request("GET", "/glory/regions")).get("items") or []
+            items = (await glory.request("GET", "/glory/regions")).get("items") or []
             extra = "\n\n" + "\n".join(f"<code>{x.get('id')}</code> — {x.get('name', '')} ({x.get('price_tjs', '?')} см)"
                                        for x in items[:40])
         except Exception as e:
@@ -987,23 +994,47 @@ async def got_setting(message: Message, state: FSMContext, bot: Bot):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,20}", value):
             return await message.answer("ID-и регион нодуруст. Масалан <code>ru</code> ё <code>auto</code>")
         await db.set_setting("glory_region", "" if value.lower() == "auto" else value)
+    elif key == "donatix_api_key":
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        if value.lower() == "off":
+            await db.set_setting("donatix_api_key", "")
+        elif not re.fullmatch(r"dx_[A-Za-z0-9_-]{6,}", value):
+            return await message.answer("Калид нодуруст. Бояд бо dx_ сар шавад ё <code>off</code>.")
+        else:
+            probe = DonatixSupplier(DONATIX_URL, value)
+            balance = await probe.balance_usd()
+            await probe.close()
+            if balance is None:
+                return await message.answer("❌ Donatix ин калидро қабул накард. Ҳеҷ чиз тағйир наёфт.")
+            await db.set_setting("donatix_api_key", value)
+            await message.answer(f"✅ Donatix барои гилдия сабт шуд. Баланс: {balance:.2f} USD.")
+        if isinstance(supplier.impl, FazerCardsSupplier):  # rebuild with the new guild key, same main key
+            old = supplier.impl
+            supplier.configure(old.api_key)
+            await old.close()
     elif key == "supplier_api_key":
         try:
             await message.delete()  # don't leave the key in the chat
         except Exception:
             pass
-        if not re.fullmatch(r"dx_[A-Za-z0-9_]{6,}", value):
-            return await message.answer("Калид нодуруст. Бояд бо dx_ сар шавад.")
-        old = supplier.impl
+        if not re.fullmatch(r"(?:dx|fc)_[A-Za-z0-9_-]{6,}", value):
+            return await message.answer("Калид нодуруст. Бояд бо fc_ (FazerCards) ё dx_ (Donatix) сар шавад.")
+        old, old_key = supplier.impl, getattr(supplier.impl, "api_key", "")
+        if supplier_kind(value) == "fazer" and supplier_kind(old_key) == "donatix" \
+                and not (config.overrides.get("donatix_api_key") or config.donatix_api_key):
+            await db.set_setting("donatix_api_key", old_key)  # the old Donatix key keeps serving guild bots
         supplier.configure(value)
         balance = await supplier.balance_usd()
         if balance is None:
             await supplier.impl.close()
             supplier.impl = old
-            return await message.answer("❌ Donatix ин калидро қабул накард (ё дастрас нест). Калиди кӯҳна монд.")
+            return await message.answer(f"❌ {supplier_name(value)} ин калидро қабул накард (ё дастрас нест). Калиди кӯҳна монд.")
         await old.close()
         await db.set_setting("supplier_api_key", value)
-        await message.answer(f"✅ Калид сабт шуд. Баланси Donatix: {balance:.2f} USD. Каталог нав мешавад…")
+        await message.answer(f"✅ Калид сабт шуд: <b>{supplier.name}</b>. Баланс: {balance:.2f} USD. Каталог нав мешавад…")
         try:
             await message.answer(f"🛒 {await sync_supplier_catalog()}")
         except Exception as e:
