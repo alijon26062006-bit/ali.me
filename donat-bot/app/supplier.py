@@ -561,16 +561,18 @@ class FazerCardsSupplier(DonatixSupplier):
             games = await self._validate_games()
         except Exception as e:
             return {"supported": False, "error": str(e)[:200]}
-        if cid not in games:
+        # the check uses one id per game ("free_fire") while the shop has one per region ("free_fire_cis")
+        vid = max((g for g in games if cid == g or cid.startswith(g + "_")), key=len, default="")
+        if not vid:
             return {"supported": False}
-        wanted = [str(f.get("key")) for f in games[cid] if isinstance(f, dict) and f.get("key")]
+        wanted = [str(f.get("key")) for f in games[vid] if isinstance(f, dict) and f.get("key")]
         body = {k: str(fields[k]) for k in wanted if k in fields}
         if wanted and not body and len(wanted) == 1 and len(fields) == 1:  # same value, other key name
             body = {wanted[0]: str(next(iter(fields.values())))}
         if not await self.account_limit.acquire(max_wait=3):
             return {"supported": False}
         try:
-            data = await self.request("POST", "/topups/validate-id", json={"category_id": cid, "fields": body or fields})
+            data = await self.request("POST", "/topups/validate-id", json={"category_id": vid, "fields": body or fields})
             result = {"supported": True, "valid": bool(data.get("valid")), "player_name": data.get("player_name") or ""}
         except Exception as e:  # 422: couldn't confirm, 502/503: check is down — never block the order for it
             return {"supported": False, "error": str(e)[:200]}
