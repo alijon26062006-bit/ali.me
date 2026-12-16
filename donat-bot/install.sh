@@ -133,18 +133,44 @@ if [ -n "${USE_SSLIP:-}" ]; then  # free permanent name for the server's own IP:
   else echo "⚠️ IP-и серверро ёфта натавонистам / Не удалось узнать IP сервера — остаётся туннель"; fi
 fi
 if [ -n "$DOMAIN" ]; then
-  say "HTTPS бо Caddy барои $DOMAIN"
+  say "HTTPS барои / для $DOMAIN"
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then ufw allow 80/tcp; ufw allow 443/tcp; fi
   systemctl disable --now "$SERVICE" 2>/dev/null || true  # the old tunnel service is replaced below
   set_env WEBAPP_URL "https://$DOMAIN"
-  if ! command -v caddy >/dev/null; then
-    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https gnupg
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
-    apt-get update -y && apt-get install -y caddy
+  if ss -ltnpH 'sport = :443' 2>/dev/null | grep -q nginx || { systemctl is-active --quiet nginx && ! command -v caddy >/dev/null; }; then
+    # nginx already serves other sites on 80/443: add one more site there (other sites stay untouched)
+    systemctl disable --now caddy 2>/dev/null || true
+    cat > /etc/nginx/conf.d/donat-bot.conf <<NGX
+server {
+    listen 80;
+    server_name $DOMAIN;
+    client_max_body_size 20m;
+    location / {
+        proxy_pass http://127.0.0.1:$PORT;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+NGX
+    nginx -t && systemctl reload nginx
+    command -v certbot >/dev/null && dpkg -s python3-certbot-nginx >/dev/null 2>&1 || apt-get install -y certbot python3-certbot-nginx
+    if certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos --register-unsafely-without-email --redirect --keep-until-expiring; then
+      echo "✅ HTTPS (nginx + Let's Encrypt): https://$DOMAIN"
+    else
+      echo "⚠️ Сертификат гирифта нашуд / Сертификат не получен — порт 80 бояд аз интернет кушода бошад / должен быть открыт"
+    fi
+  else
+    if ! command -v caddy >/dev/null; then
+      apt-get install -y debian-keyring debian-archive-keyring apt-transport-https gnupg
+      curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+      curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
+      apt-get update -y && apt-get install -y caddy
+    fi
+    printf '%s {\n    reverse_proxy 127.0.0.1:%s\n}\n' "$DOMAIN" "$PORT" > /etc/caddy/Caddyfile
+    systemctl restart caddy
   fi
-  printf '%s {\n    reverse_proxy 127.0.0.1:%s\n}\n' "$DOMAIN" "$PORT" > /etc/caddy/Caddyfile
-  systemctl restart caddy
   pkill -f "cloudflared tunnel" 2>/dev/null || true
   START_CMD="$APP/venv/bin/python $APP/run.py"
 else
