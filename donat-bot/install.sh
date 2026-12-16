@@ -22,7 +22,7 @@ say "Танзимот / Настройки"
 # Arguments in any order, recognised by their shape:
 #   123456:ABC…   bot token        fc_…  FazerCards API key   dx_live_…  Donatix API key
 #   dcp_…         DCPay key (automatic Dushanbe City payments)
-#   sslip         permanent https address <server-ip>.sslip.io (no domain needed) instead of a temporary tunnel
+#   sslip         permanent https address donat.<server-ip>.sslip.io (no domain needed) instead of a temporary tunnel
 #   7418217143    admin ID         shop.tj    domain
 #   owner=7418217143  new owner: full access, gets the Panel button
 BOT_TOKEN=${BOT_TOKEN:-}; ADMIN_IDS=${ADMIN_IDS:-}; DOMAIN=${DOMAIN:-}; SUPPLIER_KEY=${SUPPLIER_KEY:-}; NEW_OWNER=""
@@ -127,9 +127,9 @@ set_env WEB_PORT "$PORT"
 echo "Порт: $PORT"
 chmod 600 "$APP/.env"
 
-if [ -n "${USE_SSLIP:-}" ]; then  # free permanent name for the server's own IP: 1.2.3.4 -> 1-2-3-4.sslip.io
+if [ -n "${USE_SSLIP:-}" ]; then  # free permanent name for the server's own IP: 1.2.3.4 -> donat.1-2-3-4.sslip.io (own name, no clash with other sites)
   IP=$(curl -4 -fsS -m 10 https://api.ipify.org || curl -4 -fsS -m 10 https://ifconfig.me || true)
-  if [[ "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then DOMAIN="${IP//./-}.sslip.io"; echo "🌐 Суроғаи доимӣ / Постоянный адрес: $DOMAIN"
+  if [[ "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then DOMAIN="donat.${IP//./-}.sslip.io"; echo "🌐 Суроғаи доимӣ / Постоянный адрес: $DOMAIN"
   else echo "⚠️ IP-и серверро ёфта натавонистам / Не удалось узнать IP сервера — остаётся туннель"; fi
 fi
 if [ -n "$DOMAIN" ]; then
