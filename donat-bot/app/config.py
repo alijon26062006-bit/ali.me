@@ -134,9 +134,17 @@ class Config:
             m.pay_url = self.overrides.get(f"pay_url:{m.id}", m.pay_url)
         return methods
 
+    @property
+    def dcpay_on(self) -> bool:
+        """DCPay key set (and not switched off): Dushanbe City payments are confirmed automatically."""
+        key = self.overrides.get("dcpay_api_key") or os.getenv("DCPAY_API_KEY", "")
+        return key.strip().startswith("dcp_") and self.overrides.get("dcpay_off") != "1"
+
     def method_enabled(self, m: PaymentMethod) -> bool:
-        """A method is shown to customers when it has a card number and an admin hasn't switched it off."""
-        return bool(m.card.strip()) and self.overrides.get(f"enabled:{m.id}", "1") == "1"
+        """A method is shown to customers when it has a card number (for Dushanbe City DCPay gives the card)
+        and an admin hasn't switched it off."""
+        has_card = bool(m.card.strip()) or (m.id == "dc" and self.dcpay_on)
+        return has_card and self.overrides.get(f"enabled:{m.id}", "1") == "1"
 
     @property
     def payment_methods(self) -> list[PaymentMethod]:

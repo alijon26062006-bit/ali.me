@@ -16,7 +16,8 @@ from ..keyboards import PANEL_BUTTON, reply_menu
 from ..config import config
 from ..db import db, order_code, topup_code
 from ..services import (admin_order_kb, apply_menu_button, any_method, money, receipt_caption, receipt_kb,
-                        remember_admin_copy, user_link)
+                        register_dcpay_webhook, remember_admin_copy, user_link)
+from ..dcpay import DCPayError, dcpay
 from ..supplier import DonatixSupplier, DONATIX_URL, FazerCardsSupplier, supplier, supplier_kind, supplier_name
 from ..web import MEDIA_DIR
 from .admin import Broadcast, stats_text
@@ -891,6 +892,8 @@ SETTING_PROMPTS = {
     "shop_name": "🏷 Номи нави мағоза (масалан <code>NEMAT DONAT</code>), то 32 ҳарф",
     "supplier_api_key": ("🔑 Калиди нави таъминкунанда:\n<code>fc_…</code> — FazerCards\n<code>dx_…</code> — Donatix\n"
                          "Паём баъд аз сабт нест карда мешавад."),
+    "dcpay_api_key": ("💳 Калиди DCPay (<code>dcp_…</code>) — тасдиқи худкори пардохтҳои Душанбе Сити.\n"
+                      "<code>off</code> — хомӯш (чекҳо дастӣ санҷида мешаванд)."),
     "donatix_api_key": ("🛡 Калиди Donatix (<code>dx_…</code>) танҳо барои ботҳои гилдия, вақте таъминкунанда FazerCards аст.\n"
                         "<code>off</code> — хомӯш (фармоишҳои гилдия ба админҳо меоянд)."),
     "glory_region": ("🛡 Регион барои ботҳои гилдия (ID аз рӯйхати Donatix).\n"
@@ -913,6 +916,7 @@ def _settings_view() -> tuple[str, InlineKeyboardMarkup]:
             f"📢 Обунаи ҳатмӣ: {('✅ ' + o.get('sub_channel', '')) if sub_on and o.get('sub_channel') else '❌ хомӯш'}\n"
             f"🔑 Таъминкунанда: <b>{supplier.name}</b> · {('…' + key[-4:]) if key else 'калид нест'}\n"
             + (f"🛡 Donatix барои гилдия: {('…' + dx[-4:]) if dx else '❌ нест (дастӣ)'}\n" if supplier_kind(key) == "fazer" else "")
+            + f"💳 DCPay (Душанбе Сити худкор): {'✅ фаъол' if config.dcpay_on else '❌ хомӯш'}\n"
             + f"🛡 Региони ботҳои гилдия: {o.get('glory_region') or 'худкор (СНГ)'}")
     return text, kb(
         [B(text="📞 Дастгирӣ", callback_data="ap:sv:support_url"), B(text="⭐ Канал", callback_data="ap:sv:reviews_url")],
@@ -923,7 +927,8 @@ def _settings_view() -> tuple[str, InlineKeyboardMarkup]:
         [B(text="🛍 Мағоза: " + ("хомӯш кун" if config.menu_button else "фаъол кун"), callback_data="ap:menubtn")],
         [B(text="🔑 Калиди API", callback_data="ap:sv:supplier_api_key"),
          B(text="🛡 Регион · гилдия", callback_data="ap:sv:glory_region")],
-        [B(text="🛡 Donatix барои гилдия", callback_data="ap:sv:donatix_api_key")],
+        [B(text="🛡 Donatix барои гилдия", callback_data="ap:sv:donatix_api_key"),
+         B(text="💳 DCPay", callback_data="ap:sv:dcpay_api_key")],
         [BACK])
 
 
@@ -994,6 +999,31 @@ async def got_setting(message: Message, state: FSMContext, bot: Bot):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,20}", value):
             return await message.answer("ID-и регион нодуруст. Масалан <code>ru</code> ё <code>auto</code>")
         await db.set_setting("glory_region", "" if value.lower() == "auto" else value)
+    elif key == "dcpay_api_key":
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        if value.lower() == "off":
+            await db.set_setting("dcpay_off", "1")
+            await message.answer("💳 DCPay хомӯш шуд. Пардохтҳои Душанбе Сити бо чек қабул мешаванд.")
+        elif not re.fullmatch(r"dcp_[A-Za-z0-9_-]{8,}", value):
+            return await message.answer("Калид нодуруст. Бояд бо dcp_ сар шавад ё <code>off</code>.")
+        else:
+            old = config.overrides.get("dcpay_api_key", "")
+            await db.set_setting("dcpay_api_key", value)
+            await db.set_setting("dcpay_off", "")
+            try:
+                await dcpay.me()
+            except DCPayError as e:
+                await db.set_setting("dcpay_api_key", old)
+                return await message.answer(f"❌ DCPay калидро қабул накард: <code>{e.code or e.status}</code> {e}")
+            except Exception as e:
+                await db.set_setting("dcpay_api_key", old)
+                return await message.answer(f"❌ DCPay дастрас нест: {str(e)[:120]}")
+            hook = await register_dcpay_webhook()
+            await message.answer("✅ DCPay пайваст шуд. Пардохтҳои Душанбе Сити худкор тасдиқ мешаванд.\n"
+                                 f"Вебхук: {'✅' if hook == 'ok' else hook}")
     elif key == "donatix_api_key":
         try:
             await message.delete()

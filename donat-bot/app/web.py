@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import asyncio
 
 from aiogram import Bot
 from aiogram.utils.web_app import safe_parse_webapp_init_data
@@ -16,7 +17,8 @@ from aiohttp import web
 from .catalog import GROUPS, get_catalog, get_product
 from .config import BASE_DIR, config
 from .db import db, order_code, topup_code
-from .services import ShopError, check_supplier_order, clean_fields, create_order, create_topup, level_info
+from . import dcpay as dcpay_mod
+from .services import ShopError, check_supplier_order, dcpay_invoice_update, clean_fields, create_order, create_topup, level_info
 from .subscription import is_subscribed
 from .supplier import supplier
 from .texts import t
@@ -154,6 +156,40 @@ async def donatix_hook(request: web.Request):
     return web.json_response({"ok": True})
 
 
+async def dcpay_hook(request: web.Request):
+    """DCPay webhook: invoice.paid is the payment signal. Signature checked on the raw body before anything
+    else; every event id is handled once; the answer goes back at once, the work runs after it."""
+    body = await request.read()
+    header = request.headers.get("X-DCPay-Signature", "")
+    if not any(dcpay_mod.verify_signature(s, header, body) for s in dcpay_mod.webhook_secrets()):
+        log.warning("DCPay webhook: bad signature")
+        return web.json_response({"ok": False}, status=400)
+    try:
+        event = json.loads(body)
+    except ValueError:
+        return web.json_response({"ok": False}, status=400)
+    kind = request.headers.get("X-DCPay-Event") or str(event.get("type", ""))
+    event_id = request.headers.get("X-DCPay-Event-Id") or str(event.get("id", ""))
+    if kind == "ping":
+        return web.json_response({"ok": True})
+    invoice = ((event.get("data") or {}).get("invoice")) if isinstance(event.get("data"), dict) else None
+    if not isinstance(invoice, dict):
+        return web.json_response({"ok": True})
+    if event_id and not await db.remember_dcpay_event(event_id):
+        return web.json_response({"ok": True, "duplicate": True})
+
+    async def work():
+        try:
+            log.info("DCPay %s %s: %s", kind, event_id, await dcpay_invoice_update(request.app["bot"], invoice, kind))
+        except Exception:
+            log.exception("DCPay webhook %s", event_id)
+            if event_id:
+                await db.forget_dcpay_event(event_id)  # the poller (or a resend) can still apply it
+
+    asyncio.create_task(work())
+    return web.json_response({"ok": True})
+
+
 async def history(request: web.Request):
     uid = request["user"]["id"]
     orders = [{"code": order_code(o["id"]), "title": o["title"], "amount": o["amount"], "uid": o["game_uid"],
@@ -224,6 +260,7 @@ def create_app(bot: Bot) -> web.Application:
     app.router.add_get("/api/history", history)
     app.router.add_post("/api/check", check_account)
     app.router.add_post("/api/donatix-hook", donatix_hook)
+    app.router.add_post("/dcpay/webhook", dcpay_hook)
     app.router.add_get("/api/notifications", notifications)
     app.router.add_post("/api/notifications/read", notifications_read)
     app.router.add_post("/api/settings", settings)

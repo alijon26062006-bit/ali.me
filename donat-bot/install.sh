@@ -21,6 +21,7 @@ ask_secret() { local v; read -r -s -p "$1" v </dev/tty; echo >/dev/tty; v=${v//$
 say "Танзимот / Настройки"
 # Arguments in any order, recognised by their shape:
 #   123456:ABC…   bot token        fc_…  FazerCards API key   dx_live_…  Donatix API key
+#   dcp_…         DCPay key (automatic Dushanbe City payments)
 #   7418217143    admin ID         shop.tj    domain
 #   owner=7418217143  new owner: full access, gets the Panel button
 BOT_TOKEN=${BOT_TOKEN:-}; ADMIN_IDS=${ADMIN_IDS:-}; DOMAIN=${DOMAIN:-}; SUPPLIER_KEY=${SUPPLIER_KEY:-}; NEW_OWNER=""
@@ -28,6 +29,7 @@ for arg in "$@"; do
   arg=${arg//[[:space:]]/}
   if [[ "$arg" =~ ^[0-9]+:[A-Za-z0-9_-]{30,}$ ]]; then BOT_TOKEN=$arg
   elif [[ "$arg" =~ ^(dx|fc)_[A-Za-z0-9_-]+$ ]]; then SUPPLIER_KEY=$arg; NEW_SUPPLIER_KEY=$arg
+  elif [[ "$arg" =~ ^dcp_[A-Za-z0-9_-]+$ ]]; then DCPAY_KEY=$arg
   elif [[ "$arg" =~ ^owner[=:]([0-9]{5,15})$ ]]; then NEW_OWNER=${BASH_REMATCH[1]}; ADMIN_IDS=${ADMIN_IDS:+$ADMIN_IDS,}$NEW_OWNER
   elif [[ "$arg" =~ ^[0-9]{5,15}$ ]]; then ADMIN_IDS=${ADMIN_IDS:+$ADMIN_IDS,}$arg
   elif [[ "$arg" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then DOMAIN=$arg
@@ -93,6 +95,10 @@ if [ -n "$ADMIN_IDS" ]; then  # add to the admins already saved, never replace t
   MERGED=$(printf '%s,%s' "$OLD_ADMINS" "$ADMIN_IDS" | tr ',' '\n' | grep -E '^[0-9]+$' | awk '!seen[$0]++' | paste -sd, -)
   set_env ADMIN_IDS "$MERGED"
   echo "👥 Админҳо / Админы: $MERGED"
+fi
+if [ -n "${DCPAY_KEY:-}" ]; then
+  set_env DCPAY_API_KEY "$DCPAY_KEY"
+  echo "✅ DCPay: ${DCPAY_KEY:0:8}… — пардохтҳои Душанбе Сити худкор тасдиқ мешаванд / автоподтверждение оплат ДС"
 fi
 if [ -n "$SUPPLIER_KEY" ]; then
   # switching Donatix -> FazerCards: the old Donatix key stays for Free Fire guild bots (FazerCards has none)
@@ -218,6 +224,16 @@ has_dx = db.execute("SELECT value FROM settings WHERE key='donatix_api_key' AND 
 if key.startswith("fc_") and old.startswith("dx_") and not has_dx:
     db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('donatix_api_key', ?)", (old,))
 db.execute("DELETE FROM settings WHERE key IN ('supplier_api_key', 'supplier_catalog')")
+db.commit()
+PY
+fi
+
+if [ -n "${DCPAY_KEY:-}" ] && [ -f "$APP/data.db" ]; then  # the key given here beats one saved in /panel
+  python3 - "$APP/data.db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+db.execute("DELETE FROM settings WHERE key IN ('dcpay_api_key', 'dcpay_off')")
 db.commit()
 PY
 fi

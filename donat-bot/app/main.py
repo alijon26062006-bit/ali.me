@@ -13,8 +13,8 @@ from .db import db
 from .handlers import admin, panel, shop, user
 from .keyboards import reply_menu
 from .subscription import SubscriptionMiddleware
-from .services import (apply_menu_button, balance_watcher, delivery_worker, receipt_reminder, requeue_unsent_orders,
-                       supplier_poller)
+from .services import (apply_menu_button, balance_watcher, dcpay_poller, delivery_worker, receipt_reminder,
+                       register_dcpay_webhook, requeue_unsent_orders, supplier_poller)
 from .web import create_app
 
 
@@ -60,7 +60,8 @@ async def main():
     logging.info("Mini App server on http://%s:%s", config.web_host, config.web_port)
 
     tasks = [asyncio.create_task(supplier_poller(bot)), asyncio.create_task(receipt_reminder(bot)),
-             asyncio.create_task(balance_watcher(bot))]
+             asyncio.create_task(balance_watcher(bot)), asyncio.create_task(dcpay_poller(bot))]
+    logging.info("DCPay webhook: %s", await register_dcpay_webhook())
     tasks += [asyncio.create_task(delivery_worker(bot)) for _ in range(3)]
     await requeue_unsent_orders()
     tasks.append(asyncio.create_task(catalog_sync_loop()))

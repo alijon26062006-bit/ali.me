@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS topups (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dcpay_events (  -- webhook ids already handled (DCPay may send one event twice)
+    event_id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
@@ -122,7 +126,10 @@ class DB:
         """Add columns introduced after the first release to existing databases."""
         new_columns = {
             "topups": {"reject_reason": "TEXT", "receipt_unique_id": "TEXT", "reminded": "INTEGER NOT NULL DEFAULT 0",
-                       "handled_by": "INTEGER"},
+                       "handled_by": "INTEGER",
+                       # DCPay invoice: id, exact amount with dirams the customer must send, card, page, status
+                       "dcpay_invoice_id": "INTEGER", "dcpay_amount": "REAL", "dcpay_card": "TEXT",
+                       "dcpay_pay_url": "TEXT", "dcpay_status": "TEXT", "dcpay_expires_at": "TEXT"},
             "orders": {"handled_by": "INTEGER", "fields": "TEXT"},
         }
         for table, cols in new_columns.items():
@@ -254,6 +261,34 @@ class DB:
         return await self.execute(
             "INSERT INTO topups (user_id, amount, method, status, order_id, created_at, updated_at)"
             " VALUES (?,?,?,?,?,?,?)", user_id, round(amount, 2), method, "waiting", order_id, t, t)
+
+    async def set_topup_dcpay(self, topup_id: int, invoice: dict):
+        await self.execute(
+            "UPDATE topups SET dcpay_invoice_id=?, dcpay_amount=?, dcpay_card=?, dcpay_pay_url=?, dcpay_status=?,"
+            " dcpay_expires_at=?, updated_at=? WHERE id=?", int(invoice["id"]), float(invoice["amount"]),
+            invoice.get("card_number") or "", invoice.get("pay_url") or invoice.get("pay_page_url") or "",
+            invoice.get("status") or "open", invoice.get("expires_at") or "", now(), topup_id)
+
+    async def set_dcpay_status(self, topup_id: int, status: str):
+        await self.execute("UPDATE topups SET dcpay_status=? WHERE id=?", status, topup_id)
+
+    async def topup_by_invoice(self, invoice_id: int) -> dict | None:
+        return await self.fetchone("SELECT * FROM topups WHERE dcpay_invoice_id=?", invoice_id)
+
+    async def open_dcpay_topups(self, max_age: int = 26 * 3600) -> list[dict]:
+        return await self.fetchall(
+            "SELECT * FROM topups WHERE dcpay_invoice_id IS NOT NULL AND dcpay_status='open'"
+            " AND status IN ('waiting','review') AND created_at>? ORDER BY id LIMIT 30", now() - max_age)
+
+    async def remember_dcpay_event(self, event_id: str) -> bool:
+        """False if this webhook event was already handled."""
+        cur = await self.conn.execute("INSERT OR IGNORE INTO dcpay_events (event_id, created_at) VALUES (?,?)",
+                                      (event_id, now()))
+        await self.conn.commit()
+        return cur.rowcount == 1
+
+    async def forget_dcpay_event(self, event_id: str):
+        await self.execute("DELETE FROM dcpay_events WHERE event_id=?", event_id)
 
     async def get_topup(self, topup_id: int) -> dict | None:
         return await self.fetchone("SELECT * FROM topups WHERE id=?", topup_id)

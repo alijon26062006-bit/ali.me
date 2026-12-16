@@ -8,11 +8,12 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot
-from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import BufferedInputFile, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
 from .catalog import CATEGORY_BY_ID, PRODUCTS, get_product
 from .config import config
-from . import receipt
+from . import dcpay as dcpay_mod, receipt
+from .dcpay import ADMIN_ERRORS, DCPayError, dcpay
 from .db import db, order_code, topup_code
 from .supplier import WRONG_ACCOUNT_CODES, supplier
 from .texts import t
@@ -568,16 +569,56 @@ async def create_topup(bot: Bot, user: dict, base_amount: float, method: str, or
     old = await db.waiting_topup(user["id"])
     if old:  # one open request at a time
         await cancel_topup(bot, old["id"], silent=True)
-    amount = await db.unique_amount(base_amount) if config.unique_cents else round(base_amount, 2)
+    auto = method == "dc" and dcpay_mod.enabled()
+    if auto:  # DCPay adds its own dirams (50.01) and matches the payment by them
+        amount = round(base_amount, 2)
+    else:
+        amount = await db.unique_amount(base_amount) if config.unique_cents else round(base_amount, 2)
     topup_id = await db.create_topup(user["id"], amount, method, order_id)
+    if auto and not await attach_dcpay_invoice(bot, topup_id, user):
+        if not pm.card.strip():  # no card of our own to fall back to
+            await db.set_topup_status(topup_id, "cancelled", ("waiting",))
+            if order_id:
+                await db.set_order_status(order_id, "cancelled", only_from="unpaid")
+            raise ShopError(t(user.get("lang"), "dcpay_unavailable"))
     await send_payment_message(bot, user, topup_id)
-    return {"code": topup_code(topup_id), "amount": amount,
-            "pay_url": payment_link(config.method(method), await db.get_topup(topup_id))}
+    topup = await db.get_topup(topup_id)
+    return {"code": topup_code(topup_id), "amount": topup["dcpay_amount"] or amount,
+            "pay_url": payment_link(config.method(method), topup)}
+
+
+_dcpay_alerts: dict[str, float] = {}
+
+
+async def attach_dcpay_invoice(bot: Bot, topup_id: int, user: dict) -> bool:
+    """Creates the DCPay invoice for a Dushanbe City request. False: DCPay can't take it now (the request
+    then works the old way: our card + receipt checked by admins)."""
+    code = topup_code(topup_id)
+    topup = await db.get_topup(topup_id)
+    try:
+        invoice = await dcpay.create_invoice(topup["amount"], code, f"{config.shop_name} {code}",
+                                             {"topup_id": topup_id, "user_id": user["id"]}, lifetime_minutes=60)
+        await db.set_topup_dcpay(topup_id, invoice)
+        return True
+    except DCPayError as e:
+        log.warning("DCPay invoice for %s: %s (%s)", code, e, e.code)
+        if e.code == "no_free_amount":
+            raise ShopError(t(user.get("lang"), "dcpay_busy"))
+        if (e.code in ADMIN_ERRORS or e.status in (401, 402, 403)) and time.time() - _dcpay_alerts.get(e.code, 0) > 3600:
+            _dcpay_alerts[e.code] = time.time()
+            await notify_admins(bot, f"⚠️ <b>DCPay кор намекунад</b>: <code>{e.code or e.status}</code> — {e}\n"
+                                     "Пардохтҳои Душанбе Сити ҳоло бо чек (дастӣ) қабул мешаванд.")
+        return False
+    except Exception:
+        log.exception("DCPay invoice for %s", code)
+        return False
 
 
 def payment_link(pm, topup: dict) -> str:
     """Button link for paying a request: Dushanbe City gets a pay.dc.tj link with the card and exact amount
     filled in; other methods use the link an admin set in /panel, if any."""
+    if topup.get("dcpay_pay_url"):  # DCPay page: amount, card, copy buttons, timer, receipt upload
+        return topup["dcpay_pay_url"]
     if pm.id == "dc":
         link = config.dc_pay_link(pm.card, topup["amount"], f"{config.shop_name} {topup_code(topup['id'])}")
         if link:
@@ -596,9 +637,17 @@ async def send_payment_message(bot: Bot, user: dict, topup_id: int):
     if topup["order_id"]:
         order = await db.get_order(topup["order_id"])
         order_line = t(lang, "pay_order_line", title=order["title"], uid=order["game_uid"])
-    text = t(lang, "pay_request", code=topup_code(topup_id), order_line=order_line, amount=amount,
-             method=pm.title, card_label=pm.card_label, card=pm.card)
     rows = []
+    if topup.get("dcpay_invoice_id"):  # exact amount with dirams: that's how DCPay recognises the payment
+        exact = f"{topup['dcpay_amount']:.2f}"
+        text = t(lang, "pay_request_auto", code=topup_code(topup_id), order_line=order_line, amount=exact,
+                 card=topup["dcpay_card"])
+        rows.append([InlineKeyboardButton(text=t(lang, "btn_copy_amount"), copy_text=CopyTextButton(text=exact)),
+                     InlineKeyboardButton(text=t(lang, "btn_copy_card"),
+                                          copy_text=CopyTextButton(text=re.sub(r"\D", "", topup["dcpay_card"])))])
+    else:
+        text = t(lang, "pay_request", code=topup_code(topup_id), order_line=order_line, amount=amount,
+                 method=pm.title, card_label=pm.card_label, card=pm.card)
     link = payment_link(pm, topup)
     if link:
         rows.append([InlineKeyboardButton(text=t(lang, "btn_pay"), url=link, style="success")])
@@ -611,6 +660,8 @@ async def cancel_topup(bot: Bot, topup_id: int, silent: bool = False) -> bool:
     topup = await db.get_topup(topup_id)
     if not topup or not await db.set_topup_status(topup_id, "cancelled", ("waiting",)):
         return False
+    if topup.get("dcpay_invoice_id") and topup.get("dcpay_status") == "open":
+        asyncio.create_task(_cancel_invoice(topup))
     if topup["order_id"]:
         await db.set_order_status(topup["order_id"], "cancelled", only_from="unpaid")
     if not silent:
@@ -685,13 +736,16 @@ async def submit_receipt(bot: Bot, user: dict, file_id: str, unique_id: str | No
         return None
     topup = await db.get_topup(topup["id"])
     await notify_admins(bot, await receipt_caption(topup), receipt_kb(topup["id"]), photo=file_id, ref=f"top:{topup['id']}")
+    if topup.get("dcpay_invoice_id") and topup.get("dcpay_status") == "open":  # DCPay seller can confirm it too
+        asyncio.create_task(_forward_receipt(bot, topup, file_id))
     return topup
 
 
-async def approve_topup(bot: Bot, topup_id: int, amount: float | None = None, admin_id: int | None = None) -> bool:
+async def approve_topup(bot: Bot, topup_id: int, amount: float | None = None, admin_id: int | None = None,
+                        only_from: tuple[str, ...] = ("waiting", "review")) -> bool:
     if amount is not None and amount <= 0:
         return False
-    if not await db.set_topup_status(topup_id, "approved", ("waiting", "review"), handled_by=admin_id,
+    if not await db.set_topup_status(topup_id, "approved", only_from, handled_by=admin_id,
                                      amount=round(amount, 2) if amount is not None else None):
         return False
     topup = await db.get_topup(topup_id)
@@ -743,3 +797,101 @@ async def receipt_reminder(bot: Bot):
                                         receipt_kb(topup["id"]), photo=topup["receipt_file_id"], ref=f"top:{topup['id']}")
         except Exception:
             log.exception("receipt reminder")
+
+
+# ---------------------------------------------------------------- DCPay (automatic Dushanbe City payments)
+async def _cancel_invoice(topup: dict):
+    try:
+        await dcpay.cancel_invoice(topup["dcpay_invoice_id"])
+        await db.set_dcpay_status(topup["id"], "cancelled")
+    except Exception as e:  # already paid / expired at DCPay: the webhook or poller sorts it out
+        log.info("DCPay cancel %s: %s", topup["dcpay_invoice_id"], e)
+
+
+async def _forward_receipt(bot: Bot, topup: dict, file_id: str):
+    try:
+        buf = await bot.download(file_id)
+        await dcpay.send_receipt(topup["dcpay_invoice_id"], buf.read(), f"{topup_code(topup['id'])}.jpg", "image/jpeg")
+    except Exception as e:  # 409 already paid, 429 too many receipts: admins still have the photo
+        log.info("DCPay receipt for %s: %s", topup_code(topup["id"]), e)
+
+
+async def _topup_for_invoice(invoice: dict) -> dict | None:
+    topup = await db.topup_by_invoice(int(invoice.get("id") or 0)) if invoice.get("id") else None
+    if not topup:
+        m = re.fullmatch(r"TOP-(\d+)", str(invoice.get("order_id") or ""))
+        topup = await db.get_topup(int(m.group(1)) - 2600) if m else None
+        if topup and topup.get("dcpay_invoice_id") not in (None, invoice.get("id")):
+            topup = None  # same code, different invoice: not ours
+    return topup
+
+
+async def dcpay_invoice_update(bot: Bot, invoice: dict, event: str = "") -> str:
+    """Applies a DCPay invoice state (from the webhook or from polling). Safe to call many times."""
+    status = (event.removeprefix("invoice.") or str(invoice.get("status", ""))).lower()
+    topup = await _topup_for_invoice(invoice)
+    if not topup:
+        return "unknown invoice"
+    if status == "paid":
+        # money really arrived: credit it even if the customer had cancelled the request in the meantime
+        done = await approve_topup(bot, topup["id"], admin_id=None, only_from=("waiting", "review", "cancelled"))
+        await db.set_dcpay_status(topup["id"], "paid")
+        if done:
+            log.info("DCPay: %s paid", topup_code(topup["id"]))
+        return "paid" if done else "already handled"
+    if status in ("expired", "cancelled"):
+        await db.set_dcpay_status(topup["id"], status)
+        if status == "expired" and topup["status"] == "waiting" and await cancel_topup(bot, topup["id"], silent=True):
+            await notify_user(bot, topup["user_id"], "dcpay_expired", code=topup_code(topup["id"]))
+        return status
+    return "ignored"
+
+
+async def dcpay_poller(bot: Bot):
+    """Backup for the webhook (e.g. while the server address changes): asks DCPay about open invoices
+    from our server every 15 seconds. The webhook stays the main signal."""
+    while True:
+        await asyncio.sleep(15)
+        if not dcpay_mod.enabled():
+            continue
+        try:
+            for topup in await db.open_dcpay_topups():
+                try:
+                    invoice = await dcpay.get_invoice(topup["dcpay_invoice_id"])
+                except DCPayError as e:
+                    if e.status == 404:
+                        await db.set_dcpay_status(topup["id"], "missing")
+                    continue
+                if str(invoice.get("status")) != "open":
+                    await dcpay_invoice_update(bot, invoice)
+        except Exception:
+            log.exception("dcpay poller")
+
+
+def _find_key(obj, key: str, depth: int = 0):
+    if depth > 4:
+        return None
+    if isinstance(obj, dict):
+        if isinstance(obj.get(key), str):
+            return obj[key]
+        for v in obj.values():
+            found = _find_key(v, key, depth + 1)
+            if found:
+                return found
+    return None
+
+
+async def register_dcpay_webhook() -> str:
+    """Points DCPay at this server's https address and keeps the secret it returns (for signatures)."""
+    if not dcpay_mod.enabled() or not config.webapp_url.startswith("https://"):
+        return "skip"
+    try:
+        res = await dcpay.set_webhook(config.webapp_url + "/dcpay/webhook")
+    except Exception as e:
+        log.warning("DCPay webhook registration: %s", e)
+        return f"error: {e}"
+    secret = _find_key(res, "secret")
+    if secret:
+        await db.set_setting("dcpay_webhook_secret", secret)
+    log.info("DCPay webhook -> %s/dcpay/webhook", config.webapp_url)
+    return "ok"
