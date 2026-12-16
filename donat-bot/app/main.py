@@ -50,6 +50,9 @@ async def main():
 
     await bot.set_my_commands([BotCommand(command="start", description="Менюи асосӣ")])
     await apply_menu_button(bot)
+    if config.webapp_url and config.overrides.get("last_webapp_url") != config.webapp_url:
+        await db.set_setting("last_webapp_url", config.webapp_url)  # new address: old Mini App buttons are dead,
+        await db.set_setting("panel_kb_sent", "")                   # so admins get fresh bottom buttons
     await send_panel_buttons(bot)
     if not config.webapp_url.startswith("https://"):
         logging.warning("WEBAPP_URL is not an https:// URL — Mini App buttons are disabled")

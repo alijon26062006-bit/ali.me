@@ -22,6 +22,7 @@ say "Танзимот / Настройки"
 # Arguments in any order, recognised by their shape:
 #   123456:ABC…   bot token        fc_…  FazerCards API key   dx_live_…  Donatix API key
 #   dcp_…         DCPay key (automatic Dushanbe City payments)
+#   sslip         permanent https address <server-ip>.sslip.io (no domain needed) instead of a temporary tunnel
 #   7418217143    admin ID         shop.tj    domain
 #   owner=7418217143  new owner: full access, gets the Panel button
 BOT_TOKEN=${BOT_TOKEN:-}; ADMIN_IDS=${ADMIN_IDS:-}; DOMAIN=${DOMAIN:-}; SUPPLIER_KEY=${SUPPLIER_KEY:-}; NEW_OWNER=""
@@ -30,6 +31,7 @@ for arg in "$@"; do
   if [[ "$arg" =~ ^[0-9]+:[A-Za-z0-9_-]{30,}$ ]]; then BOT_TOKEN=$arg
   elif [[ "$arg" =~ ^(dx|fc)_[A-Za-z0-9_-]+$ ]]; then SUPPLIER_KEY=$arg; NEW_SUPPLIER_KEY=$arg
   elif [[ "$arg" =~ ^dcp_[A-Za-z0-9_-]+$ ]]; then DCPAY_KEY=$arg
+  elif [ "$arg" = "sslip" ]; then USE_SSLIP=1
   elif [[ "$arg" =~ ^owner[=:]([0-9]{5,15})$ ]]; then NEW_OWNER=${BASH_REMATCH[1]}; ADMIN_IDS=${ADMIN_IDS:+$ADMIN_IDS,}$NEW_OWNER
   elif [[ "$arg" =~ ^[0-9]{5,15}$ ]]; then ADMIN_IDS=${ADMIN_IDS:+$ADMIN_IDS,}$arg
   elif [[ "$arg" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then DOMAIN=$arg
@@ -125,8 +127,15 @@ set_env WEB_PORT "$PORT"
 echo "Порт: $PORT"
 chmod 600 "$APP/.env"
 
+if [ -n "${USE_SSLIP:-}" ]; then  # free permanent name for the server's own IP: 1.2.3.4 -> 1-2-3-4.sslip.io
+  IP=$(curl -4 -fsS -m 10 https://api.ipify.org || curl -4 -fsS -m 10 https://ifconfig.me || true)
+  if [[ "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then DOMAIN="${IP//./-}.sslip.io"; echo "🌐 Суроғаи доимӣ / Постоянный адрес: $DOMAIN"
+  else echo "⚠️ IP-и серверро ёфта натавонистам / Не удалось узнать IP сервера — остаётся туннель"; fi
+fi
 if [ -n "$DOMAIN" ]; then
   say "HTTPS бо Caddy барои $DOMAIN"
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then ufw allow 80/tcp; ufw allow 443/tcp; fi
+  systemctl disable --now "$SERVICE" 2>/dev/null || true  # the old tunnel service is replaced below
   set_env WEBAPP_URL "https://$DOMAIN"
   if ! command -v caddy >/dev/null; then
     apt-get install -y debian-keyring debian-archive-keyring apt-transport-https gnupg
@@ -136,6 +145,7 @@ if [ -n "$DOMAIN" ]; then
   fi
   printf '%s {\n    reverse_proxy 127.0.0.1:%s\n}\n' "$DOMAIN" "$PORT" > /etc/caddy/Caddyfile
   systemctl restart caddy
+  pkill -f "cloudflared tunnel" 2>/dev/null || true
   START_CMD="$APP/venv/bin/python $APP/run.py"
 else
   say "Туннели муваққатии Cloudflare (бе домен)"
