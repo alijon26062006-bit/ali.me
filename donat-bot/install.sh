@@ -120,8 +120,9 @@ set_env WEB_HOST "127.0.0.1"
 PORT=$(grep -E '^WEB_PORT=' "$APP/.env" | cut -d= -f2- || true)
 systemctl stop "$SERVICE" 2>/dev/null || true
 port_busy() { ss -ltnH "sport = :$1" 2>/dev/null | grep -q .; }
-if [ -z "$PORT" ] || port_busy "$PORT"; then
-  for p in $(seq 8080 8099); do port_busy "$p" || { PORT=$p; break; }; done
+# own port range: 8080 is popular with other programs, which then take it first after a reboot
+if [ -z "$PORT" ] || [ "$PORT" = "8080" ] || port_busy "$PORT"; then
+  for p in $(seq 18080 18099); do port_busy "$p" || { PORT=$p; break; }; done
 fi
 set_env WEB_PORT "$PORT"
 echo "Порт: $PORT"

@@ -59,7 +59,19 @@ async def main():
 
     runner = web.AppRunner(create_app(bot))
     await runner.setup()
-    await web.TCPSite(runner, config.web_host, config.web_port).start()
+    for attempt in range(13):  # the previous instance may still hold the port for a few seconds
+        try:
+            await web.TCPSite(runner, config.web_host, config.web_port).start()
+            break
+        except OSError as e:
+            if attempt == 12:
+                logging.error("port %s is still busy — another program uses it (change WEB_PORT)", config.web_port)
+                await runner.cleanup()
+                await db.close()  # an open database keeps the process alive and systemd would never restart it
+                await bot.session.close()
+                raise
+            logging.warning("port %s busy (%s), retrying in 5 s", config.web_port, e)
+            await asyncio.sleep(5)
     logging.info("Mini App server on http://%s:%s", config.web_host, config.web_port)
 
     tasks = [asyncio.create_task(supplier_poller(bot)), asyncio.create_task(receipt_reminder(bot)),
