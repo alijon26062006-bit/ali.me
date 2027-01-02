@@ -9,7 +9,7 @@ from .. import keyboards as kb
 from ..config import config
 from ..db import db, order_code, topup_code
 from ..services import DuplicateReceipt, level_info, money, cancel_topup, submit_receipt, safe_send
-from ..subscription import is_subscribed
+from ..subscription import missing_channels, subscribe_kb, subscribe_text
 from ..texts import t
 
 router = Router(name="user")
@@ -148,8 +148,15 @@ async def cb_set_cur(call: CallbackQuery):
 @router.callback_query(F.data == "sub:check")
 async def cb_sub_check(call: CallbackQuery, bot: Bot):
     user, _ = await ensure_user(call.from_user)
-    if not await is_subscribed(bot, call.from_user.id):
-        return await call.answer(t(user["lang"], "sub_need_short"), show_alert=True)
+    missing = await missing_channels(bot, call.from_user.id)
+    if missing:  # show only the channels still left
+        await call.answer(t(user["lang"], "sub_need_short"), show_alert=True)
+        try:
+            await call.message.edit_text(await subscribe_text(bot, user["lang"], missing),
+                                         reply_markup=await subscribe_kb(bot, user["lang"], missing))
+        except Exception:  # same channels as before: Telegram refuses an unchanged message
+            pass
+        return
     await call.answer()
     await call.message.edit_text(t(user["lang"], "sub_ok"))
     await send_welcome(call.message, user["lang"])

@@ -18,6 +18,7 @@ from ..db import db, order_code, topup_code
 from ..services import (admin_order_kb, apply_menu_button, any_method, money, receipt_caption, receipt_kb,
                         register_dcpay_webhook, remember_admin_copy, user_link)
 from ..dcpay import DCPayError, dcpay
+from ..subscription import MAX_CHANNELS, channel_title, parse_entry
 from ..supplier import DonatixSupplier, DONATIX_URL, FazerCardsSupplier, supplier, supplier_kind, supplier_name
 from ..web import MEDIA_DIR
 from .admin import Broadcast, stats_text
@@ -887,7 +888,9 @@ async def cb_price_toggle(call: CallbackQuery):
 SETTING_PROMPTS = {
     "support_url": "📞 Линки дастгирӣ: <code>@username</code> ё <code>https://t.me/...</code>",
     "reviews_url": "⭐ Линки канал/шарҳҳо: <code>@channel</code> ё <code>https://t.me/...</code>",
-    "sub_channel": ("📢 Канали обунаи ҳатмӣ: <code>@channel</code>\n"
+    "sub_channel": ("➕ Канали нав барои обунаи ҳатмӣ (канали худ ё канали спонсор):\n"
+                    "• канали кушод: <code>@channel</code>\n"
+                    "• канали пӯшида: <code>-1001234567890 https://t.me/+AbCdEf</code> (ID ва линки даъват)\n\n"
                     "Аввал ботро ба канал ҳамчун <b>админ</b> илова кунед, вагарна санҷида наметавонад."),
     "shop_name": "🏷 Номи нави мағоза (масалан <code>NEMAT DONAT</code>), то 32 ҳарф",
     "supplier_api_key": ("🔑 Калиди нави таъминкунанда:\n<code>fc_…</code> — FazerCards\n<code>dx_…</code> — Donatix\n"
@@ -913,14 +916,14 @@ def _settings_view() -> tuple[str, InlineKeyboardMarkup]:
             f"🛍 Тугмаи «Мағоза» (чапи майдони паём): {'✅ фаъол' if config.menu_button else '❌ хомӯш'}\n"
             f"📞 Дастгирӣ: {config.support_url}\n"
             f"⭐ Канал/шарҳҳо: {config.reviews_url}\n"
-            f"📢 Обунаи ҳатмӣ: {('✅ ' + o.get('sub_channel', '')) if sub_on and o.get('sub_channel') else '❌ хомӯш'}\n"
+            f"📢 Обунаи ҳатмӣ: {('✅ ' + str(len(_sub_list())) + ' канал') if sub_on and _sub_list() else '❌ хомӯш'}\n"
             f"🔑 Таъминкунанда: <b>{supplier.name}</b> · {('…' + key[-4:]) if key else 'калид нест'}\n"
             + (f"🛡 Donatix барои гилдия: {('…' + dx[-4:]) if dx else '❌ нест (дастӣ)'}\n" if supplier_kind(key) == "fazer" else "")
             + f"💳 DCPay (Душанбе Сити худкор): {'✅ фаъол' if config.dcpay_on else '❌ хомӯш'}\n"
             + f"🛡 Региони ботҳои гилдия: {o.get('glory_region') or 'худкор (СНГ)'}")
     return text, kb(
         [B(text="📞 Дастгирӣ", callback_data="ap:sv:support_url"), B(text="⭐ Канал", callback_data="ap:sv:reviews_url")],
-        [B(text="📢 Канали обуна", callback_data="ap:sv:sub_channel"),
+        [B(text=f"📢 Каналҳои обуна ({len(_sub_list())})", callback_data="ap:subs"),
          B(text="⏸ Обунаро хомӯш" if sub_on else "▶️ Обунаро фаъол", callback_data="ap:subt")],
         [B(text="🏷 Номи мағоза", callback_data="ap:sv:shop_name"),
          B(text="🪙 Тиинҳо: " + ("хомӯш кун" if cents else "фаъол кун"), callback_data="ap:cents")],
@@ -983,9 +986,16 @@ async def got_setting(message: Message, state: FSMContext, bot: Bot):
         await db.set_setting(key, link)
     elif key == "sub_channel":
         m = re.fullmatch(r"(?:https://t\.me/|@)?([A-Za-z0-9_]{4,32})", value)
-        channel = f"@{m.group(1)}" if m else value if re.fullmatch(r"-100\d{6,}", value) else ""
+        p = re.fullmatch(r"(-100\d{6,})[\s|]+(https://t\.me/(?:\+|joinchat/)[A-Za-z0-9_-]+)", value)
+        channel, entry = (f"@{m.group(1)}", f"@{m.group(1)}") if m else (p.group(1), f"{p.group(1)}|{p.group(2)}") if p else ("", "")
         if not channel:
-            return await message.answer("Канал нодуруст. Масалан @mychannel")
+            return await message.answer("Канал нодуруст. Масалан <code>@mychannel</code> ё "
+                                        "<code>-1001234567890 https://t.me/+AbCdEf</code>")
+        channels = _sub_list()
+        if any(c.split("|")[0].lower() == channel.lower() for c in channels):
+            return await message.answer("Ин канал аллакай дар рӯйхат аст.")
+        if len(channels) >= MAX_CHANNELS:
+            return await message.answer(f"Ҳадди аксар {MAX_CHANNELS} канал.")
         try:
             me = await bot.me()
             member = await bot.get_chat_member(channel, me.id)
@@ -993,8 +1003,11 @@ async def got_setting(message: Message, state: FSMContext, bot: Bot):
                 return await message.answer(f"⚠️ Бот дар {channel} админ нест. Ботро админ кунед ва боз фиристед.")
         except Exception as e:
             return await message.answer(f"⚠️ Каналро ёфта натавонистам ё бот админ нест: {str(e)[:120]}")
-        await db.set_setting("sub_channel", channel)
+        await db.set_setting("sub_channel", ",".join(channels + [entry]))
         await db.set_setting("sub_required", "1")
+        await state.clear()
+        text, markup = await _subs_view(bot)
+        return await message.answer("✅ Канал илова шуд.\n\n" + text, reply_markup=markup, disable_web_page_preview=True)
     elif key == "glory_region":
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,20}", value):
             return await message.answer("ID-и регион нодуруст. Масалан <code>ru</code> ё <code>auto</code>")
@@ -1093,13 +1106,60 @@ async def cb_cents_toggle(call: CallbackQuery):
     await call.answer()
 
 
+def _sub_list() -> list[str]:
+    return [c.strip() for c in config.overrides.get("sub_channel", "").split(",") if c.strip()]
+
+
+async def _subs_view(bot: Bot) -> tuple[str, InlineKeyboardMarkup]:
+    channels = _sub_list()
+    on = config.overrides.get("sub_required") == "1"
+    lines = ["📢 <b>Обунаи ҳатмӣ</b> — " + ("✅ фаъол" if on and channels else "❌ хомӯш"),
+             "Харидор бояд ба <b>ҳамаи</b> ин каналҳо обуна шавад (канали худ ва спонсорҳо).", ""]
+    rows = []
+    for i, entry in enumerate(channels):
+        chat, link = parse_entry(entry)
+        title = await channel_title(bot, entry)
+        lines.append(f"{i + 1}. <b>{title}</b> — <code>{chat}</code>")
+        rows.append([B(text=f"🗑 {title[:28]}", callback_data=f"ap:subdel:{i}", style="danger")])
+    if not channels:
+        lines.append("Ҳоло канал нест.")
+    rows.append([B(text="➕ Илова кардани канал", callback_data="ap:sv:sub_channel", style="success")])
+    if channels:
+        rows.append([B(text="⏸ Хомӯш кардан" if on else "▶️ Фаъол кардан", callback_data="ap:subt")])
+    rows.append([B(text="⬅️ Танзимот", callback_data="ap:set")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "ap:subs")
+async def cb_subs(call: CallbackQuery, bot: Bot, state: FSMContext):
+    await state.clear()
+    text, markup = await _subs_view(bot)
+    await call.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("ap:subdel:"))
+async def cb_sub_delete(call: CallbackQuery, bot: Bot):
+    channels = _sub_list()
+    i = int(call.data.split(":")[2])
+    if i >= len(channels):
+        return await call.answer("Аллакай нест карда шуд", show_alert=True)
+    removed = channels.pop(i)
+    await db.set_setting("sub_channel", ",".join(channels))
+    if not channels:
+        await db.set_setting("sub_required", "0")
+    text, markup = await _subs_view(bot)
+    await call.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    await call.answer(f"🗑 {removed.split('|')[0]}")
+
+
 @router.callback_query(F.data == "ap:subt")
-async def cb_sub_toggle(call: CallbackQuery):
-    if not config.overrides.get("sub_channel"):
-        return await call.answer("Аввал канали обунаро гузоред", show_alert=True)
+async def cb_sub_toggle(call: CallbackQuery, bot: Bot):
+    if not _sub_list():
+        return await call.answer("Аввал канали обунаро илова кунед", show_alert=True)
     on = config.overrides.get("sub_required") == "1"
     await db.set_setting("sub_required", "0" if on else "1")
-    text, markup = _settings_view()
+    text, markup = await _subs_view(bot)
     await call.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
     await call.answer("⏸ Хомӯш" if on else "▶️ Фаъол")
 

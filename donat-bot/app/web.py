@@ -19,7 +19,7 @@ from .config import BASE_DIR, config
 from .db import db, order_code, topup_code
 from . import dcpay as dcpay_mod
 from .services import ShopError, check_supplier_order, dcpay_invoice_update, clean_fields, create_order, create_topup, level_info
-from .subscription import is_subscribed
+from .subscription import missing_channels
 from .supplier import supplier
 from .texts import t
 
@@ -98,8 +98,10 @@ async def me(request: web.Request):
 
 
 async def require_subscription(request: web.Request):
-    if not await is_subscribed(request.app["bot"], request["user"]["id"]):
-        raise ShopError(f"{t(request['user']['lang'], 'sub_need_short')}: {config.sub_channel}")
+    missing = await missing_channels(request.app["bot"], request["user"]["id"])
+    if missing:
+        names = ", ".join(e.split("|")[0] for e in missing)
+        raise ShopError(f"{t(request['user']['lang'], 'sub_need_short')}: {names}")
 
 
 async def post_order(request: web.Request):

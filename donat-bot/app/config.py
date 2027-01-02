@@ -90,9 +90,17 @@ class Config:
         return self.overrides.get("reviews_url") or self.reviews_url_env
 
     @property
+    def sub_channels(self) -> list[str]:
+        """Channels customers must join before buying (ours and sponsors'); empty = no requirement.
+        Entry: @name, or -100… id|invite link of a private channel."""
+        if self.overrides.get("sub_required") != "1":
+            return []
+        return [c.strip() for c in self.overrides.get("sub_channel", "").split(",") if c.strip()]
+
+    @property
     def sub_channel(self) -> str:
-        """Channel customers must join before buying (@name or -100… id); empty = no requirement."""
-        return self.overrides.get("sub_channel", "") if self.overrides.get("sub_required") == "1" else ""
+        """Required channels as text (for messages and the Mini App)."""
+        return ", ".join(c.split("|")[0] for c in self.sub_channels)
 
     def dc_pay_link(self, card: str, amount: float, comment: str) -> str:
         """Dushanbe City payment link: opens the DC app with the card and the exact amount filled in."""
